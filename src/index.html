@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Управление двигателем</title>
+    <title>Управление моторами</title>
     <style>
       body {
         font:
@@ -16,7 +16,7 @@
       }
       main {
         max-width: 420px;
-        margin: 10vh auto;
+        margin: 0 auto;
         background: white;
         border-radius: 16px;
         padding: 24px;
@@ -24,6 +24,14 @@
       }
       h1 {
         font-size: 24px;
+      }
+      h2 {
+        font-size: 18px;
+      }
+      section + section {
+        margin-top: 24px;
+        padding-top: 12px;
+        border-top: 1px solid #e7edf5;
       }
       label {
         display: block;
@@ -69,36 +77,67 @@
         color: white;
         font-weight: 700;
       }
-      #status {
+      #status, #drive-status {
         min-height: 1.5em;
         color: #475569;
+      }
+      .drive-pad {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+      }
+      .drive-pad button {
+        touch-action: none;
+        user-select: none;
+        min-height: 52px;
+        padding: 8px;
+      }
+      .drive-pad button[aria-pressed="true"] {
+        background: #225ed6;
+        color: white;
       }
     </style>
   </head>
   <body>
     <main>
-      <h1>Управление двигателем</h1>
-      <label for="revs">Количество оборотов (1–1000)</label>
-      <div class="row">
-        <input
-          id="revs"
-          type="number"
-          min="1"
-          max="1000"
-          step="1"
-          value="5"
-        /><button id="minus" type="button" aria-label="Уменьшить">−</button
-        ><button id="plus" type="button" aria-label="Увеличить">+</button>
-      </div>
-      <label for="speed">Скорость (об/мин, 25–250)</label>
-      <input id="speed" type="number" min="25" max="250" step="1" value="125" />
-      <small>Скорость применяется при следующем запуске.</small>
-      <button id="direction" class="wide" type="button">
-        Направление: по часовой
-      </button>
-      <button id="start" class="wide start" type="button" disabled>Вращать</button>
+      <h1>Управление моторами</h1>
       <button id="stop" class="wide stop" type="button">Экстренный стоп</button>
-      <p id="status" role="status"></p>
+      <section aria-labelledby="drive-heading">
+        <h2 id="drive-heading">Ход</h2>
+        <p>Удерживайте кнопку для движения.</p>
+        <div class="drive-pad">
+          <button type="button" data-drive="forward" aria-pressed="false">↑ Вперёд</button>
+          <button type="button" data-drive="backward" aria-pressed="false">↓ Назад</button>
+          <button type="button" data-drive="left" aria-pressed="false">← Влево</button>
+          <button type="button" data-drive="right" aria-pressed="false">→ Вправо</button>
+        </div>
+        <label for="drive-power">Тяга <output id="drive-power-value" for="drive-power">60%</output></label>
+        <input id="drive-power" type="range" min="1" max="100" value="60" />
+        <p id="drive-status" role="status">Тяга отключена.</p>
+      </section>
+      <section aria-labelledby="step-heading">
+        <h2 id="step-heading">Шаговый двигатель</h2>
+        <label for="revs">Количество оборотов (1–1000)</label>
+        <div class="row">
+          <input
+            id="revs"
+            type="number"
+            min="1"
+            max="1000"
+            step="1"
+            value="5"
+          /><button id="minus" type="button" aria-label="Уменьшить">−</button
+          ><button id="plus" type="button" aria-label="Увеличить">+</button>
+        </div>
+        <label for="speed">Скорость (об/мин, 25–250)</label>
+        <input id="speed" type="number" min="25" max="250" step="1" value="125" />
+        <small>Скорость применяется при следующем запуске.</small>
+        <button id="direction" class="wide" type="button">
+          Направление: по часовой
+        </button>
+        <button id="start" class="wide start" type="button" disabled>Вращать</button>
+        <p id="status" role="status"></p>
+      </section>
       <script>
         let clockwise = true, busy = false, ready = false, token = null;
         let pendingMove = false, stopping = false, uncertain = false, generation = 0;
@@ -123,11 +162,12 @@
           direction.textContent =
             "Направление: " + (clockwise ? "по часовой" : "против часовой");
         };
-        async function request(url, options = {}) {
+        async function request(url, options = {}, timeoutMs = 12000, readResponse) {
           const controller = new AbortController();
-          const timeout = setTimeout(() => controller.abort(), 12000);
+          const timeout = setTimeout(() => controller.abort(), timeoutMs);
           try {
-            return await fetch(url, { ...options, signal: controller.signal });
+            const response = await fetch(url, { ...options, signal: controller.signal });
+            return readResponse ? await readResponse(response) : response;
           } finally {
             clearTimeout(timeout);
           }
@@ -158,6 +198,7 @@
           if (stopPromise) return stopPromise;
           stopping = true;
           uncertain = true;
+          if (cancelDrive()) driveStatus.textContent = "Остановка тяги…";
           ++generation;
           token = null;
           controls();
@@ -168,8 +209,10 @@
               if (!r.ok) throw new Error(await r.text());
               uncertain = false;
               busy = false;
+              driveStatus.textContent = "Тяга отключена.";
             } catch (e) {
               status.textContent = "Не удалось подтвердить остановку. Повторите остановку.";
+              driveStatus.textContent = "Остановка тяги не подтверждена.";
             } finally {
               stopping = false;
               controls();
@@ -220,6 +263,118 @@
           }
         };
         document.getElementById("stop").onclick = stopMotor;
+
+        const drivePower = document.getElementById("drive-power");
+        const drivePowerValue = document.getElementById("drive-power-value");
+        const driveStatus = document.getElementById("drive-status");
+        let driveSession = null, driveStopping = false;
+        drivePower.oninput = () => { drivePowerValue.value = drivePower.value + "%"; };
+
+        function cancelDrive() {
+          if (!driveSession) return false;
+          clearTimeout(driveSession.renewal);
+          driveSession.button.setAttribute("aria-pressed", "false");
+          driveSession = null;
+          return true;
+        }
+
+        async function releaseDrive(message = "Тяга отключена.") {
+          const token = driveSession?.token;
+          if (!cancelDrive()) return;
+          if (!token) {
+            driveStatus.textContent = message;
+            return;
+          }
+          driveStopping = true;
+          driveStatus.textContent = "Остановка тяги…";
+          try {
+            const r = await request("/drive/stop", {
+              method: "POST", body: new URLSearchParams({ token }), keepalive: true,
+            }, 1000);
+            if (!r.ok) throw new Error();
+            driveStatus.textContent = message;
+          } catch {
+            driveStatus.textContent = "Нет подтверждения остановки. Тяга отключится по тайм-ауту.";
+          } finally {
+            driveStopping = false;
+          }
+        }
+
+        async function driveCommand(url, body) {
+          const options = { method: "POST" };
+          if (body) options.body = new URLSearchParams(body);
+          return request(url, options, 750, async r => {
+            if (!r.ok) throw new Error(await r.text());
+            const { token } = await r.json();
+            if (typeof token !== "string" || !token) throw new Error("Неверный ответ ESP32.");
+            return token;
+          });
+        }
+
+        async function updateDrive(session, body) {
+          if (session !== driveSession) return;
+          try {
+            const token = await driveCommand("/drive", body);
+            if (session !== driveSession) return;
+            driveStatus.textContent = "Тяга включена.";
+            session.renewal = setTimeout(() => updateDrive(session, { token }), 200);
+          } catch (error) {
+            if (session === driveSession) await releaseDrive("Управление прервано. " + error.message);
+          }
+        }
+
+        async function pressDrive(button, input) {
+          if (driveSession || driveStopping || stopping || uncertain) return;
+          const session = { button, input, renewal: null, token: null };
+          driveSession = session;
+          button.setAttribute("aria-pressed", "true");
+          driveStatus.textContent = "Отправка команды…";
+          const power = drivePower.value;
+          try {
+            const token = await driveCommand("/drive/prepare");
+            if (session === driveSession) {
+              session.token = token;
+              await updateDrive(session, { direction: button.dataset.drive, power, token });
+            }
+          } catch (error) {
+            if (session === driveSession) {
+              cancelDrive();
+              driveStatus.textContent = "Не удалось запустить тягу. " + error.message;
+            }
+          }
+        }
+
+        for (const button of document.querySelectorAll("[data-drive]")) {
+          button.addEventListener("pointerdown", event => {
+            if (event.button !== 0 || driveSession || driveStopping || stopping || uncertain) return;
+            event.preventDefault();
+            button.setPointerCapture(event.pointerId);
+            pressDrive(button, event.pointerId);
+          });
+          for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+            button.addEventListener(type, event => {
+              if (driveSession?.input === event.pointerId) releaseDrive();
+            });
+          }
+          button.addEventListener("contextmenu", event => event.preventDefault());
+          button.addEventListener("keydown", event => {
+            if (event.key !== " " && event.key !== "Enter") return;
+            event.preventDefault();
+            if (!event.repeat) pressDrive(button, event.key);
+          });
+          button.addEventListener("blur", () => {
+            if (driveSession?.button === button && typeof driveSession.input === "string") releaseDrive();
+          });
+        }
+        window.addEventListener("keyup", event => {
+          if (driveSession?.input === event.key) releaseDrive();
+        });
+        window.addEventListener("blur", () => releaseDrive());
+        window.addEventListener("pagehide", () => releaseDrive());
+        document.addEventListener("visibilitychange", () => {
+          if (document.hidden) releaseDrive();
+        });
+
         async function update() {
           if (!stopping && !uncertain && !pendingMove) await refreshStatus();
           setTimeout(update, 1000);

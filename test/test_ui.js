@@ -4,7 +4,7 @@ const vm = require('node:vm');
 
 const html = fs.readFileSync('src/index.html', 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
-const elements = Object.fromEntries(['revs', 'speed', 'status', 'start', 'direction', 'minus', 'plus', 'stop'].map(id => [id, { value: id === 'speed' ? '125' : '5', disabled: false, textContent: '' }]));
+const elements = Object.fromEntries(['revs', 'speed', 'status', 'start', 'direction', 'minus', 'plus', 'stop', 'drive-power', 'drive-power-value', 'drive-status'].map(id => [id, { value: id === 'speed' ? '125' : '5', disabled: false, textContent: '' }]));
 let resolveStop;
 const stopResponse = new Promise(resolve => { resolveStop = resolve; });
 let token = '123-0';
@@ -12,7 +12,8 @@ let stopCalls = 0;
 let submittedMove;
 const response = data => ({ ok: true, json: async () => data, text: async () => '' });
 const context = {
-  document: { getElementById: id => elements[id] },
+  document: { getElementById: id => elements[id], querySelectorAll: () => [], addEventListener() {} },
+  window: { addEventListener() {} },
   URLSearchParams, AbortController,
   setTimeout: () => 0, clearTimeout: () => {},
   fetch: async (url, options) => {
@@ -49,7 +50,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   const other = Object.fromEntries(Object.keys(elements).map(id => [id, { value: id === 'speed' ? '125' : '5', disabled: false, textContent: '' }]));
   const second = {
     ...context,
-    document: { getElementById: id => other[id] },
+    document: { ...context.document, getElementById: id => other[id] },
     fetch: async url => {
       if (url === '/status') return response({ busy: false, ready: true, token: revision });
       if (url === '/move') return lateMove;
@@ -72,7 +73,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   const thirdElements = Object.fromEntries(Object.keys(elements).map(id => [id, { value: id === 'speed' ? '125' : '5', disabled: false, textContent: '' }]));
   const third = {
     ...context,
-    document: { getElementById: id => thirdElements[id] },
+    document: { ...context.document, getElementById: id => thirdElements[id] },
     fetch: async url => {
       if (url === '/status') return response({ busy: false, ready: true, token: '123-0' });
       throw new Error('connection lost');

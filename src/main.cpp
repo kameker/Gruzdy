@@ -2,8 +2,10 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <esp_system.h>
+#include <esp_timer.h>
 #include "move_command.h"
 #include "command_gate.h"
+#include "tank_drive.h"
 
 // Измените оба пароля перед использованием устройства.
 constexpr char WIFI_NAME[] = "Gruzdy-ESP32";
@@ -14,6 +16,18 @@ constexpr uint32_t STEP_PIN = 25;
 constexpr uint32_t DIR_PIN = 26;
 constexpr uint32_t STEP_INTERVAL_US = 10000;
 constexpr uint32_t STEP_PULSE_US = 10;
+
+struct DriveChannel {
+  uint8_t enable;
+  uint8_t inForward;
+  uint8_t inReverse;
+};
+constexpr DriveChannel LEFT_DRIVE = {32, 27, 14};
+constexpr DriveChannel RIGHT_DRIVE = {33, 18, 19};
+constexpr uint32_t DRIVE_PWM_HZ = 2000;
+constexpr uint32_t DRIVE_PWM_MAX = 255;
+constexpr uint32_t DRIVE_WATCHDOG_US = 20000;
+
 WebServer server(80);
 MotorMove motor;
 portMUX_TYPE motorMux = portMUX_INITIALIZER_UNLOCKED;
@@ -21,6 +35,9 @@ hw_timer_t* stepTimer = nullptr;
 uint32_t moveStartedAt = 0;
 uint32_t stepIntervalUs = STEP_INTERVAL_US;
 CommandGate gate(0);
+DriveLease drive(0);
+SemaphoreHandle_t driveMutex = nullptr;
+bool driveReady = false;
 
 extern const char PAGE[] asm("_binary_src_index_html_start");
 
@@ -42,8 +59,12 @@ bool motorBusy() {
   return busy;
 }
 
-String commandToken() {
-  return String(gate.boot()) + "-" + String(gate.version());
+String commandToken(uint32_t boot, uint32_t version) {
+  return String(boot) + "-" + String(version);
+}
+
+String stepToken() {
+  return commandToken(gate.boot(), gate.version());
 }
 
 bool authorize() {
@@ -52,12 +73,17 @@ bool authorize() {
   return false;
 }
 
-void handleMove() {
-  if (!authorize()) return;
+bool authorizeCommand() {
+  if (!authorize()) return false;
   if (server.header("Origin") != "http://192.168.4.1") {
     server.send(403, "text/plain; charset=utf-8", "Недопустимый источник запроса");
-    return;
+    return false;
   }
+  return true;
+}
+
+void handleMove() {
+  if (!authorizeCommand()) return;
   if (!stepTimer) {
     server.send(503, "text/plain; charset=utf-8", "Таймер двигателя недоступен");
     return;
@@ -76,7 +102,7 @@ void handleMove() {
     server.send(400, "text/plain; charset=utf-8", "Некорректные параметры");
     return;
   }
-  if (server.arg("token") != commandToken()) {
+  if (server.arg("token") != stepToken()) {
     server.send(409, "text/plain; charset=utf-8", "Команда устарела");
     return;
   }
@@ -94,12 +120,117 @@ void handleMove() {
   server.send(200, "text/plain; charset=utf-8", "Запущено");
 }
 
-void handleStop() {
-  if (!authorize()) return;
-  if (server.header("Origin") != "http://192.168.4.1") {
-    server.send(403, "text/plain; charset=utf-8", "Недопустимый источник запроса");
+bool setupDriveChannel(const DriveChannel& channel) {
+  pinMode(channel.enable, OUTPUT);
+  digitalWrite(channel.enable, LOW);
+  pinMode(channel.inForward, OUTPUT);
+  pinMode(channel.inReverse, OUTPUT);
+  digitalWrite(channel.inForward, LOW);
+  digitalWrite(channel.inReverse, LOW);
+  return ledcAttach(channel.enable, DRIVE_PWM_HZ, 8) && ledcWrite(channel.enable, 0);
+}
+
+void setDriveChannel(const DriveChannel& channel, int8_t direction, uint32_t duty) {
+  digitalWrite(channel.inForward, direction > 0 ? HIGH : LOW);
+  digitalWrite(channel.inReverse, direction < 0 ? HIGH : LOW);
+  ledcWrite(channel.enable, duty);
+}
+
+void disableDriveOutputs() {
+  ledcWrite(LEFT_DRIVE.enable, 0);
+  ledcWrite(RIGHT_DRIVE.enable, 0);
+}
+
+void stopDrive(const String* sessionToken = nullptr) {
+  if (!driveReady) return;
+  xSemaphoreTake(driveMutex, portMAX_DELAY);
+  if (!sessionToken) {
+    drive.stop();
+    disableDriveOutputs();
+  } else {
+    const uint32_t version = drive.sessionVersion();
+    if (*sessionToken == commandToken(drive.boot(), version) && drive.stop(version)) {
+      disableDriveOutputs();
+    }
+  }
+  xSemaphoreGive(driveMutex);
+}
+
+void driveWatchdog(void*) {
+  xSemaphoreTake(driveMutex, portMAX_DELAY);
+  if (drive.expire(millis())) disableDriveOutputs();
+  xSemaphoreGive(driveMutex);
+}
+
+bool setupDrive() {
+  const bool leftReady = setupDriveChannel(LEFT_DRIVE);
+  const bool rightReady = setupDriveChannel(RIGHT_DRIVE);
+  if (!leftReady || !rightReady) return false;
+  driveMutex = xSemaphoreCreateMutex();
+  if (!driveMutex) return false;
+  drive = DriveLease(esp_random());
+  esp_timer_create_args_t config{};
+  config.callback = driveWatchdog;
+  config.name = "drive";
+  esp_timer_handle_t watchdog = nullptr;
+  return esp_timer_create(&config, &watchdog) == ESP_OK &&
+         esp_timer_start_periodic(watchdog, DRIVE_WATCHDOG_US) == ESP_OK;
+}
+
+bool authorizeDrive() {
+  if (!authorizeCommand()) return false;
+  if (driveReady) return true;
+  server.send(503, "text/plain; charset=utf-8", "Привод недоступен");
+  return false;
+}
+
+void sendDriveToken(uint32_t version) {
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", "{\"token\":\"" + commandToken(drive.boot(), version) + "\"}");
+}
+
+void handleDrivePrepare() {
+  if (!authorizeDrive()) return;
+  xSemaphoreTake(driveMutex, portMAX_DELAY);
+  const bool offered = drive.offer(millis());
+  const uint32_t version = drive.version();
+  xSemaphoreGive(driveMutex);
+  if (offered) sendDriveToken(version);
+  else server.send(409, "text/plain; charset=utf-8", "Тяга уже включена");
+}
+
+void handleDrive() {
+  if (!authorizeDrive()) return;
+  const String token = server.arg("token");
+  const bool starting = server.hasArg("direction");
+  WheelDirections wheels{};
+  uint8_t power = 0;
+  if (starting && (!parseDriveDirection(server.arg("direction").c_str(), wheels) ||
+                   !parseDrivePower(server.arg("power").c_str(), power))) {
+    server.send(400, "text/plain; charset=utf-8", "Некорректная команда тяги");
     return;
   }
+  xSemaphoreTake(driveMutex, portMAX_DELAY);
+  uint32_t version = drive.version();
+  bool accepted = false;
+  if (token == commandToken(drive.boot(), version)) {
+    const uint32_t now = millis();
+    accepted = starting ? drive.start(now, version) : drive.renew(now, version);
+    if (accepted && starting) {
+      const uint32_t duty = power * DRIVE_PWM_MAX / 100;
+      setDriveChannel(LEFT_DRIVE, wheels.left, duty);
+      setDriveChannel(RIGHT_DRIVE, wheels.right, duty);
+    }
+    version = drive.version();
+  }
+  xSemaphoreGive(driveMutex);
+  if (accepted) sendDriveToken(version);
+  else server.send(409, "text/plain; charset=utf-8", "Команда тяги устарела");
+}
+
+void handleStop() {
+  if (!authorizeCommand()) return;
+  stopDrive();
   gate.stop();
   portENTER_CRITICAL(&motorMux);
   motor.stop();
@@ -115,6 +246,8 @@ void setup() {
   digitalWrite(DIR_PIN, LOW);
   delay(100);
   Serial.begin(115200);
+  driveReady = setupDrive();
+  if (!driveReady) Serial.println("Drive initialization failed");
   stepTimer = timerBegin(1000000);
   if (stepTimer) {
     timerAttachInterrupt(stepTimer, &onStepTimer);
@@ -134,11 +267,19 @@ void setup() {
     String state = motorBusy() ? "{\"busy\":true" : "{\"busy\":false";
     state += ",\"ready\":";
     state += stepTimer ? "true" : "false";
-    state += ",\"token\":\"" + commandToken() + "\"}";
+    state += ",\"token\":\"" + stepToken() + "\"}";
     server.send(200, "application/json", state);
   });
   server.on("/move", HTTP_POST, handleMove);
   server.on("/stop", HTTP_POST, handleStop);
+  server.on("/drive/prepare", HTTP_POST, handleDrivePrepare);
+  server.on("/drive", HTTP_POST, handleDrive);
+  server.on("/drive/stop", HTTP_POST, []() {
+    if (!authorizeCommand()) return;
+    const String token = server.arg("token");
+    stopDrive(&token);
+    server.send(200, "text/plain; charset=utf-8", "Тяга отключена");
+  });
   server.begin();
 }
 
