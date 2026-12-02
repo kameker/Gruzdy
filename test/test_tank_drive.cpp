@@ -14,6 +14,28 @@ int main() {
   assert(!parseDrivePower("0", power) && !parseDrivePower("101", power));
   assert(!parseDrivePower("50.5", power) && !parseDrivePower("+50", power));
 
+  int8_t axis = 0;
+  assert(parseDriveAxis("-100", axis) && axis == -100);
+  assert(parseDriveAxis("0", axis) && axis == 0);
+  assert(parseDriveAxis("100", axis) && axis == 100);
+  assert(!parseDriveAxis("", axis) && !parseDriveAxis("-", axis));
+  assert(!parseDriveAxis("-101", axis) && !parseDriveAxis("101", axis));
+  assert(!parseDriveAxis("+25", axis) && !parseDriveAxis("20.5", axis));
+  const auto left = mixDriveAxes(-100, 0);
+  assert(left.left == -100 && left.right == 100);
+  const auto forward = mixDriveAxes(0, 40);
+  assert(forward.left == 40 && forward.right == 40);
+  const auto reverse = mixDriveAxes(0, -40);
+  assert(reverse.left == -40 && reverse.right == -40);
+  const auto curve = mixDriveAxes(30, 60);
+  assert(curve.left == 90 && curve.right == 30);
+  const auto fullCurve = mixDriveAxes(70, 70);
+  assert(fullCurve.left == 100 && fullCurve.right == 0);
+  const auto limitedCurve = mixDriveAxes(70, 70, 60);
+  assert(limitedCurve.left == 60 && limitedCurve.right == 0);
+  const auto center = mixDriveAxes(0, 0);
+  assert(center.left == 0 && center.right == 0);
+
   DriveLease drive(123);
   assert(!drive.start(100, 0) && !drive.renew(100, 0));
   assert(drive.offer(100));
@@ -39,6 +61,15 @@ int main() {
   const uint32_t cancelled = drive.version();
   assert(drive.stop(cancelled));
   assert(!drive.start(2454, cancelled));
+  assert(!drive.steer(2454, cancelled));
+
+  assert(drive.offer(2455));
+  const uint32_t joystick = drive.version();
+  assert(drive.steer(2456, joystick));
+  assert(!drive.steer(2457, joystick));
+  assert(drive.steer(2458, drive.version()));
+  assert(drive.stop(joystick));
+  assert(!drive.steer(2459, drive.version()));
 
   const uint32_t beforeWrap = UINT32_MAX - 100;
   assert(drive.offer(beforeWrap));

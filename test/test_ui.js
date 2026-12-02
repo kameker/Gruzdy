@@ -4,7 +4,12 @@ const vm = require('node:vm');
 
 const html = fs.readFileSync('src/index.html', 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
-const elements = Object.fromEntries(['revs', 'speed', 'status', 'start', 'direction', 'minus', 'plus', 'stop', 'drive-power', 'drive-power-value', 'drive-status'].map(id => [id, { value: id === 'speed' ? '125' : '5', disabled: false, textContent: '' }]));
+const elementIds = ['revs', 'speed', 'status', 'start', 'direction', 'minus', 'plus', 'stop',
+  'drive-power', 'drive-power-value', 'drive-status', 'joystick', 'joystick-thumb'];
+const createElements = () => Object.fromEntries(elementIds.map(id => [id, {
+  value: id === 'speed' ? '125' : '5', disabled: false, textContent: '', addEventListener() {},
+}]));
+const elements = createElements();
 let resolveStop;
 const stopResponse = new Promise(resolve => { resolveStop = resolve; });
 let token = '123-0';
@@ -12,7 +17,7 @@ let stopCalls = 0;
 let submittedMove;
 const response = data => ({ ok: true, json: async () => data, text: async () => '' });
 const context = {
-  document: { getElementById: id => elements[id], querySelectorAll: () => [], addEventListener() {} },
+  document: { getElementById: id => elements[id], addEventListener() {} },
   window: { addEventListener() {} },
   URLSearchParams, AbortController,
   setTimeout: () => 0, clearTimeout: () => {},
@@ -47,7 +52,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   let finishMove;
   const lateMove = new Promise(resolve => { finishMove = resolve; });
   let revision = '123-0';
-  const other = Object.fromEntries(Object.keys(elements).map(id => [id, { value: id === 'speed' ? '125' : '5', disabled: false, textContent: '' }]));
+  const other = createElements();
   const second = {
     ...context,
     document: { ...context.document, getElementById: id => other[id] },
@@ -70,7 +75,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(other.status.textContent, 'Двигатель остановлен.');
   console.log('Stop while starting: PASS');
 
-  const thirdElements = Object.fromEntries(Object.keys(elements).map(id => [id, { value: id === 'speed' ? '125' : '5', disabled: false, textContent: '' }]));
+  const thirdElements = createElements();
   const third = {
     ...context,
     document: { ...context.document, getElementById: id => thirdElements[id] },

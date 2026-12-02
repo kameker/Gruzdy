@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <stdlib.h>
 #include <string.h>
 #include "command_gate.h"
 
@@ -28,6 +30,28 @@ inline bool parseDrivePower(const char* text, uint8_t& power) {
   return true;
 }
 
+inline bool parseDriveAxis(const char* text, int8_t& axis) {
+  const bool negative = *text == '-';
+  if (negative) ++text;
+  uint8_t value = 0;
+  if (strcmp(text, "0") != 0 && !parseDrivePower(text, value)) return false;
+  axis = negative ? -value : value;
+  return true;
+}
+
+struct WheelPower {
+  int8_t left;
+  int8_t right;
+};
+
+inline WheelPower mixDriveAxes(int8_t x, int8_t y, uint8_t power = 100) {
+  const int left = y + x;
+  const int right = y - x;
+  const int scale = std::max(100, std::max(abs(left), abs(right)));
+  return {static_cast<int8_t>(left * power / scale),
+          static_cast<int8_t>(right * power / scale)};
+}
+
 // Each accepted command grants a short, single-use window for the next one.
 class DriveLease {
  public:
@@ -51,6 +75,10 @@ class DriveLease {
 
   bool renew(uint32_t now, uint32_t version) {
     return update(State::Driving, now, version);
+  }
+
+  bool steer(uint32_t now, uint32_t version) {
+    return state_ == State::Offered ? start(now, version) : renew(now, version);
   }
 
   bool expire(uint32_t now) {

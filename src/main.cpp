@@ -21,9 +21,10 @@ struct DriveChannel {
   uint8_t enable;
   uint8_t inForward;
   uint8_t inReverse;
+  int8_t lastDirection;
 };
-constexpr DriveChannel LEFT_DRIVE = {32, 27, 14};
-constexpr DriveChannel RIGHT_DRIVE = {33, 18, 19};
+DriveChannel leftDrive = {32, 27, 14, 0};
+DriveChannel rightDrive = {33, 18, 19, 0};
 constexpr uint32_t DRIVE_PWM_HZ = 2000;
 constexpr uint32_t DRIVE_PWM_MAX = 255;
 constexpr uint32_t DRIVE_WATCHDOG_US = 20000;
@@ -130,15 +131,28 @@ bool setupDriveChannel(const DriveChannel& channel) {
   return ledcAttach(channel.enable, DRIVE_PWM_HZ, 8) && ledcWrite(channel.enable, 0);
 }
 
-void setDriveChannel(const DriveChannel& channel, int8_t direction, uint32_t duty) {
-  digitalWrite(channel.inForward, direction > 0 ? HIGH : LOW);
-  digitalWrite(channel.inReverse, direction < 0 ? HIGH : LOW);
-  ledcWrite(channel.enable, duty);
+void setDriveChannel(DriveChannel& channel, int8_t power) {
+  if (power == 0) {
+    ledcWrite(channel.enable, 0);
+    return;
+  }
+  const int8_t direction = power > 0 ? 1 : -1;
+  if (direction != channel.lastDirection) {
+    if (channel.lastDirection != 0) {
+      ledcWrite(channel.enable, 0);
+      // Wait for the PWM duty update before reversing the bridge.
+      delayMicroseconds(2 * 1000000 / DRIVE_PWM_HZ);
+    }
+    digitalWrite(channel.inForward, direction > 0 ? HIGH : LOW);
+    digitalWrite(channel.inReverse, direction < 0 ? HIGH : LOW);
+    channel.lastDirection = direction;
+  }
+  ledcWrite(channel.enable, abs(power) * DRIVE_PWM_MAX / 100);
 }
 
 void disableDriveOutputs() {
-  ledcWrite(LEFT_DRIVE.enable, 0);
-  ledcWrite(RIGHT_DRIVE.enable, 0);
+  ledcWrite(leftDrive.enable, 0);
+  ledcWrite(rightDrive.enable, 0);
 }
 
 void stopDrive(const String* sessionToken = nullptr) {
@@ -163,8 +177,8 @@ void driveWatchdog(void*) {
 }
 
 bool setupDrive() {
-  const bool leftReady = setupDriveChannel(LEFT_DRIVE);
-  const bool rightReady = setupDriveChannel(RIGHT_DRIVE);
+  const bool leftReady = setupDriveChannel(leftDrive);
+  const bool rightReady = setupDriveChannel(rightDrive);
   if (!leftReady || !rightReady) return false;
   driveMutex = xSemaphoreCreateMutex();
   if (!driveMutex) return false;
@@ -203,10 +217,24 @@ void handleDrive() {
   if (!authorizeDrive()) return;
   const String token = server.arg("token");
   const bool starting = server.hasArg("direction");
-  WheelDirections wheels{};
+  const bool steering = server.hasArg("x") || server.hasArg("y");
+  WheelPower wheels{};
   uint8_t power = 0;
-  if (starting && (!parseDriveDirection(server.arg("direction").c_str(), wheels) ||
-                   !parseDrivePower(server.arg("power").c_str(), power))) {
+  bool valid = !(starting || steering) || parseDrivePower(server.arg("power").c_str(), power);
+  if (valid && steering) {
+    int8_t x = 0, y = 0;
+    valid = !starting && parseDriveAxis(server.arg("x").c_str(), x) &&
+            parseDriveAxis(server.arg("y").c_str(), y);
+    if (valid) wheels = mixDriveAxes(x, y, power);
+  } else if (valid && starting) {
+    WheelDirections directions{};
+    valid = parseDriveDirection(server.arg("direction").c_str(), directions);
+    if (valid) {
+      wheels = {static_cast<int8_t>(directions.left * power),
+                static_cast<int8_t>(directions.right * power)};
+    }
+  }
+  if (!valid) {
     server.send(400, "text/plain; charset=utf-8", "Некорректная команда тяги");
     return;
   }
@@ -215,11 +243,12 @@ void handleDrive() {
   bool accepted = false;
   if (token == commandToken(drive.boot(), version)) {
     const uint32_t now = millis();
-    accepted = starting ? drive.start(now, version) : drive.renew(now, version);
-    if (accepted && starting) {
-      const uint32_t duty = power * DRIVE_PWM_MAX / 100;
-      setDriveChannel(LEFT_DRIVE, wheels.left, duty);
-      setDriveChannel(RIGHT_DRIVE, wheels.right, duty);
+    if (steering) accepted = drive.steer(now, version);
+    else if (starting) accepted = drive.start(now, version);
+    else accepted = drive.renew(now, version);
+    if (accepted && (starting || steering)) {
+      setDriveChannel(leftDrive, wheels.left);
+      setDriveChannel(rightDrive, wheels.right);
     }
     version = drive.version();
   }
