@@ -2,6 +2,11 @@
 #include "move_command.h"
 
 int main() {
+  StepCounter counter;
+  for (int i = 0; i < 48; ++i) counter.step(1);
+  for (int i = 0; i < 72; ++i) counter.step(-1);
+  counter.step(0);
+  assert(counter.steps() == -24);
   uint32_t steps = 0;
   uint32_t interval = 0;
   assert(parseSpeed("125", interval) && interval == 10000);

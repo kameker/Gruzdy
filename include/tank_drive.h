@@ -59,6 +59,7 @@ class DriveLease {
   uint32_t boot() const { return gate_.boot(); }
   uint32_t version() const { return gate_.version(); }
   uint32_t sessionVersion() const { return sessionVersion_; }
+  bool active() const { return state_ != State::Idle; }
 
   bool offer(uint32_t now) {
     if (state_ == State::Driving) return false;

@@ -71,6 +71,8 @@
         background: #225ed6;
         color: white;
         font-weight: 600;
+        touch-action: none;
+        user-select: none;
       }
       .stop {
         background: #bd2026;
@@ -152,52 +154,32 @@
         <p id="drive-status" role="status">Тяга отключена.</p>
       </section>
       <section aria-labelledby="step-heading">
-        <h2 id="step-heading">Шаговый двигатель</h2>
-        <label for="revs">Количество оборотов (1–1000)</label>
-        <div class="row">
-          <input
-            id="revs"
-            type="number"
-            min="1"
-            max="1000"
-            step="1"
-            value="5"
-          /><button id="minus" type="button" aria-label="Уменьшить">−</button
-          ><button id="plus" type="button" aria-label="Увеличить">+</button>
-        </div>
+        <h2 id="step-heading">Актуатор</h2>
+        <p>Удерживайте кнопку для движения, отпустите для остановки.</p>
+        <p>Обороты от включения: <output id="actuator-count">0,00</output></p>
+        <small>Расчёт по импульсам; реальное положение не измеряется.</small>
         <label for="speed">Скорость (об/мин, 25–250)</label>
         <input id="speed" type="number" min="25" max="250" step="1" value="125" />
         <small>Скорость применяется при следующем запуске.</small>
-        <button id="direction" class="wide" type="button">
-          Направление: по часовой
-        </button>
-        <button id="start" class="wide start" type="button" disabled>Вращать</button>
+        <div class="row">
+          <button id="raise" class="wide start" type="button" disabled>Поднять</button>
+          <button id="lower" class="wide start" type="button" disabled>Опустить</button>
+        </div>
         <p id="status" role="status"></p>
       </section>
       <script>
-        let clockwise = true, busy = false, ready = false, token = null;
+        let busy = false, ready = false, token = null;
         let pendingMove = false, stopping = false, uncertain = false, generation = 0;
         let stopPromise = null;
-        const input = document.getElementById("revs"),
-          speed = document.getElementById("speed"),
+        const speed = document.getElementById("speed"),
           status = document.getElementById("status");
-        const start = document.getElementById("start"),
-          direction = document.getElementById("direction");
+        const raise = document.getElementById("raise"), lower = document.getElementById("lower"),
+          actuatorCount = document.getElementById("actuator-count");
         function controls() {
-          start.disabled = busy || !ready || !token || pendingMove || stopping || uncertain;
+          const blocked = busy || !ready || !token || pendingMove || stopping || uncertain;
+          raise.disabled = actuatorSession ? actuatorSession.button !== raise : blocked;
+          lower.disabled = actuatorSession ? actuatorSession.button !== lower : blocked;
         }
-        function adjust(n) {
-          let v = Number(input.value);
-          if (!Number.isInteger(v)) v = 1;
-          input.value = Math.max(1, Math.min(1000, v + n));
-        }
-        document.getElementById("minus").onclick = () => adjust(-1);
-        document.getElementById("plus").onclick = () => adjust(1);
-        direction.onclick = () => {
-          clockwise = !clockwise;
-          direction.textContent =
-            "Направление: " + (clockwise ? "по часовой" : "против часовой");
-        };
         async function request(url, options = {}, timeoutMs = 12000, readResponse) {
           const controller = new AbortController();
           const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -218,6 +200,7 @@
             busy = s.busy;
             ready = s.ready;
             token = s.token;
+            if (Number.isInteger(s.actuatorSteps)) actuatorCount.textContent = (s.actuatorSteps / 48).toFixed(2).replace(".", ",");
             if (!ready) status.textContent = "Таймер двигателя недоступен.";
             else if (busy) status.textContent = "Двигатель вращается…";
             else status.textContent = "Двигатель остановлен.";
@@ -233,6 +216,7 @@
         async function stopMotor() {
           if (stopPromise) return stopPromise;
           stopping = true;
+          cancelActuator();
           uncertain = true;
           if (cancelDrive()) driveStatus.textContent = "Остановка тяги…";
           ++generation;
@@ -257,47 +241,94 @@
           })();
           try { await stopPromise; } finally { stopPromise = null; }
         }
-        start.onclick = async () => {
-          if (start.disabled) return;
-          const v = Number(input.value);
-          if (!Number.isInteger(v) || v < 1 || v > 1000) {
-            status.textContent = "Введите целое число от 1 до 1000.";
-            return;
+        let actuatorSession = null;
+        function cancelActuator() {
+          if (!actuatorSession) return null;
+          const session = actuatorSession;
+          actuatorSession = null;
+          clearTimeout(session.timer);
+          return session;
+        }
+        async function releaseActuator() {
+          const session = cancelActuator();
+          if (!session) return;
+          if (session.token) {
+            try {
+              const r = await request("/actuator/stop", { method: "POST", body: new URLSearchParams({ token: session.token }), keepalive: true }, 1000);
+              if (!r.ok) throw new Error();
+              status.textContent = "Актуатор остановлен.";
+            } catch {
+              status.textContent = "Остановка не подтверждена; ожидается отключение по тайм-ауту.";
+            }
           }
+          pendingMove = false;
+          await refreshStatus();
+        }
+        async function actuatorRequest(url, body) {
+          return request(url, { method: "POST", ...(body ? { body: new URLSearchParams(body) } : {}) }, 900, async r => {
+            if (!r.ok) throw new Error(await r.text());
+            const result = await r.json();
+            if (typeof result.token !== "string" || !result.token) throw new Error("Неверный ответ ESP32");
+            return result.token;
+          });
+        }
+        async function renewActuator(session, nextToken) {
+          if (session !== actuatorSession) return;
+          try {
+            const next = await actuatorRequest("/actuator", { token: nextToken, direction: session.direction, speed: session.speed });
+            if (session !== actuatorSession) return;
+            status.textContent = "Актуатор движется…";
+            session.timer = setTimeout(() => renewActuator(session, next), 150);
+          } catch (error) {
+            if (session !== actuatorSession) return;
+            await releaseActuator();
+            status.textContent = "Управление прервано: " + error.message;
+          }
+        }
+        async function beginActuator(button, direction, input) {
+          if (button.disabled || actuatorSession) return;
           const rpm = Number(speed.value);
           if (!Number.isInteger(rpm) || rpm < 25 || rpm > 250) {
-            status.textContent = "Введите скорость целым числом от 25 до 250 об/мин.";
-            return;
+            status.textContent = "Введите скорость целым числом от 25 до 250 об/мин."; return;
           }
-          const moveToken = token;
-          const moveGeneration = ++generation;
+          const session = { button, direction, input, speed: String(rpm), token: null, timer: null };
+          actuatorSession = session;
           pendingMove = true;
-          token = null;
           controls();
           try {
-            const r = await request("/move", {
-              method: "POST",
-              headers: { "Content-Type": "application/x-www-form-urlencoded" },
-              body: new URLSearchParams({ revolutions: String(v), speed: String(rpm), direction: clockwise ? "1" : "0", token: moveToken }),
-            });
-            if (moveGeneration !== generation) return;
-            if (!r.ok) {
-              status.textContent = "Команда отклонена: " + await r.text();
-              await refreshStatus();
-              return;
-            }
-            busy = true;
-            status.textContent = "Двигатель вращается…";
-          } catch (e) {
-            if (moveGeneration === generation) {
-              status.textContent = "Нет подтверждения запуска; останавливаем двигатель…";
-              await stopMotor();
-            }
-          } finally {
+            const offered = await actuatorRequest("/actuator/prepare");
+            if (session !== actuatorSession) return;
+            session.token = offered;
+            await renewActuator(session, offered);
+          } catch (error) {
+            if (session !== actuatorSession) return;
+            cancelActuator();
             pendingMove = false;
-            controls();
+            await refreshStatus();
+            status.textContent = "Не удалось запустить актуатор: " + error.message;
           }
-        };
+        }
+        for (const [button, direction] of [[raise, "1"], [lower, "0"]]) {
+          button.addEventListener("pointerdown", event => {
+            if (event.button !== 0 || button.disabled) return;
+            event.preventDefault();
+            button.setPointerCapture(event.pointerId);
+            beginActuator(button, direction, event.pointerId);
+          });
+          for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+            button.addEventListener(type, event => { if (actuatorSession?.input === event.pointerId) releaseActuator(); });
+          }
+          button.addEventListener("keydown", event => {
+            if ((event.key === " " || event.key === "Enter") && !event.repeat) {
+              event.preventDefault(); beginActuator(button, direction, "keyboard");
+            }
+          });
+          button.addEventListener("keyup", event => {
+            if ((event.key === " " || event.key === "Enter") && actuatorSession?.input === "keyboard") releaseActuator();
+          });
+          button.addEventListener("blur", () => { if (actuatorSession?.input === "keyboard") releaseActuator(); });
+          button.addEventListener("contextmenu", event => event.preventDefault());
+        }
         document.getElementById("stop").onclick = stopMotor;
 
         const drivePower = document.getElementById("drive-power");
@@ -356,7 +387,7 @@
         async function driveCommand(url, body) {
           const options = { method: "POST" };
           if (body) options.body = new URLSearchParams(body);
-          return request(url, options, 750, async r => {
+          return request(url, options, 900, async r => {
             if (!r.ok) throw new Error(await r.text());
             const { token } = await r.json();
             if (typeof token !== "string" || !token) throw new Error("Неверный ответ ESP32.");
@@ -371,7 +402,7 @@
             const nextToken = await driveCommand("/drive", { x, y, power: drivePower.value, token });
             if (lease !== driveSession?.lease) return;
             driveStatus.textContent = "Тяга включена.";
-            lease.renewal = setTimeout(() => updateDrive(lease, nextToken), 60);
+            lease.renewal = setTimeout(() => updateDrive(lease, nextToken), 150);
           } catch (error) {
             if (lease === driveSession?.lease) await releaseDrive("Управление прервано. " + error.message);
           }
@@ -482,14 +513,14 @@
           if (pressedArrows.size) steerKeyboard();
           else releaseDrive();
         });
-        window.addEventListener("blur", () => releaseDrive());
-        window.addEventListener("pagehide", () => releaseDrive());
+        window.addEventListener("blur", () => { releaseDrive(); releaseActuator(); });
+        window.addEventListener("pagehide", () => { releaseDrive(); releaseActuator(); });
         document.addEventListener("visibilitychange", () => {
-          if (document.hidden) releaseDrive();
+          if (document.hidden) { releaseDrive(); releaseActuator(); }
         });
 
         async function update() {
-          if (!stopping && !uncertain && !pendingMove) await refreshStatus();
+          if (!stopping && !uncertain) await refreshStatus();
           setTimeout(update, 1000);
         }
         update();

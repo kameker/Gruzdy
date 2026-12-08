@@ -1,5 +1,18 @@
 #pragma once
 #include <stdint.h>
+#include <limits.h>
+
+class StepCounter {
+ public:
+  void step(int8_t direction) {
+    if (direction > 0 && steps_ < INT32_MAX) ++steps_;
+    if (direction < 0 && steps_ > INT32_MIN) --steps_;
+  }
+  int32_t steps() const { return steps_; }
+
+ private:
+  int32_t steps_ = 0;
+};
 
 class MotorMove {
  public:

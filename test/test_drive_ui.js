@@ -66,7 +66,7 @@ async function setup(fetch) {
     ['/drive', { x: '0', y: '44', power: '60', token: 'token-1' }],
   ]);
   controls.move(200, 30);
-  controls.runTimer(60);
+  controls.runTimer(150);
   await flush();
   assert.deepEqual(calls[2], ['/drive', { x: '82', y: '57', power: '60', token: 'token-2' }]);
   controls.move(104, 100);
@@ -79,7 +79,7 @@ async function setup(fetch) {
   await flush();
   assert.deepEqual(calls[6], ['/drive/stop', { token: 'token-5' }]);
   assert.equal(controls.stick(), '');
-  controls.runTimer(60);
+  controls.runTimer(150);
   await flush();
   assert.equal(calls.length, 7, 'release must cancel renewal');
 
@@ -88,7 +88,7 @@ async function setup(fetch) {
   await flush();
   assert.deepEqual(calls[8], ['/drive', { x: '71', y: '71', power: '60', token: 'token-8' }]);
   controls.keyUp('ArrowRight');
-  controls.runTimer(60);
+  controls.runTimer(150);
   await flush();
   assert.deepEqual(calls[9], ['/drive', { x: '0', y: '100', power: '60', token: 'token-9' }]);
   controls.keyUp('ArrowUp');
@@ -129,7 +129,7 @@ async function setup(fetch) {
   });
   stalled.press(100, 32);
   await flush();
-  stalled.runTimer(750);
+  stalled.runTimer(900);
   await flush();
   assert.match(stalled.text(), /Управление прервано/, 'the timeout must include the response body');
 
@@ -149,7 +149,7 @@ async function setup(fetch) {
   assert.deepEqual(centerCalls[2], ['/drive/stop', { token: 'held' }]);
   finishMotion(response({ token: 'late-motion' }));
   await flush();
-  centering.runTimer(60);
+  centering.runTimer(150);
   assert.equal(centerCalls.length, 3, 'a late reply cannot resume motion while centered');
   assert.match(centering.text(), /Тяга отключена/);
 

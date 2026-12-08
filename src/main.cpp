@@ -3,6 +3,7 @@
 #include <WebServer.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <limits.h>
 #include "move_command.h"
 #include "command_gate.h"
 #include "tank_drive.h"
@@ -37,6 +38,9 @@ uint32_t moveStartedAt = 0;
 uint32_t stepIntervalUs = STEP_INTERVAL_US;
 CommandGate gate(0);
 DriveLease drive(0);
+DriveLease actuator(0);
+StepCounter actuatorSteps;
+int8_t actuatorDirection = 0;
 SemaphoreHandle_t driveMutex = nullptr;
 bool driveReady = false;
 
@@ -49,6 +53,11 @@ void IRAM_ATTR onStepTimer() {
     delayMicroseconds(STEP_PULSE_US);
     digitalWrite(STEP_PIN, LOW);
     motor.step();
+    actuatorSteps.step(actuatorDirection);
+    if (!motor.busy() && actuatorDirection) {
+      actuatorDirection = 0;
+      actuator.stop();
+    }
   }
   portEXIT_CRITICAL_ISR(&motorMux);
 }
@@ -89,7 +98,10 @@ void handleMove() {
     server.send(503, "text/plain; charset=utf-8", "Таймер двигателя недоступен");
     return;
   }
-  if (motorBusy()) {
+  portENTER_CRITICAL(&motorMux);
+  const bool unavailable = motor.busy() || actuator.active();
+  portEXIT_CRITICAL(&motorMux);
+  if (unavailable) {
     server.send(409, "text/plain; charset=utf-8", "Двигатель уже вращается");
     return;
   }
@@ -174,6 +186,13 @@ void driveWatchdog(void*) {
   xSemaphoreTake(driveMutex, portMAX_DELAY);
   if (drive.expire(millis())) disableDriveOutputs();
   xSemaphoreGive(driveMutex);
+  portENTER_CRITICAL(&motorMux);
+  if (actuator.expire(millis())) {
+    motor.stop();
+    actuatorDirection = 0;
+    digitalWrite(STEP_PIN, LOW);
+  }
+  portEXIT_CRITICAL(&motorMux);
 }
 
 bool setupDrive() {
@@ -263,6 +282,8 @@ void handleStop() {
   gate.stop();
   portENTER_CRITICAL(&motorMux);
   motor.stop();
+  actuator.stop();
+  actuatorDirection = 0;
   digitalWrite(STEP_PIN, LOW);
   portEXIT_CRITICAL(&motorMux);
   server.send(200, "text/plain; charset=utf-8", "Остановлено");
@@ -287,19 +308,91 @@ void setup() {
   WiFi.mode(WIFI_AP);
   if (!WiFi.softAP(WIFI_NAME, WIFI_PASSWORD)) Serial.println("Wi-Fi AP failed");
   gate = CommandGate(esp_random());
+  actuator = DriveLease(esp_random());
   Serial.print("Open http://"); Serial.println(WiFi.softAPIP());
   const char* headers[] = {"Origin"};
   server.collectHeaders(headers, 1);
   server.on("/", HTTP_GET, []() { if (authorize()) server.send_P(200, "text/html; charset=utf-8", PAGE); });
   server.on("/status", HTTP_GET, []() {
     if (!authorize()) return;
-    String state = motorBusy() ? "{\"busy\":true" : "{\"busy\":false";
+    portENTER_CRITICAL(&motorMux);
+    const bool running = motor.busy();
+    const int32_t steps = actuatorSteps.steps();
+    portEXIT_CRITICAL(&motorMux);
+    String state = running ? "{\"busy\":true" : "{\"busy\":false";
     state += ",\"ready\":";
     state += stepTimer ? "true" : "false";
-    state += ",\"token\":\"" + stepToken() + "\"}";
+    state += ",\"token\":\"" + stepToken() + "\",\"actuatorSteps\":" + String(steps) + "}";
     server.send(200, "application/json", state);
   });
   server.on("/move", HTTP_POST, handleMove);
+  server.on("/actuator/prepare", HTTP_POST, []() {
+    if (!authorizeCommand()) return;
+    if (!stepTimer || !driveReady) { server.send(503, "text/plain", "Привод недоступен"); return; }
+    const uint32_t now = millis();
+    portENTER_CRITICAL(&motorMux);
+    const bool offered = !motor.busy() && actuator.offer(now);
+    const uint32_t version = actuator.version();
+    const uint32_t boot = actuator.boot();
+    portEXIT_CRITICAL(&motorMux);
+    if (!offered) { server.send(409, "text/plain", "Актуатор занят"); return; }
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "application/json", "{\"token\":\"" + commandToken(boot, version) + "\"}");
+  });
+  server.on("/actuator", HTTP_POST, []() {
+    if (!authorizeCommand()) return;
+    uint32_t interval = 0;
+    const String direction = server.arg("direction");
+    if ((direction != "0" && direction != "1") || !parseSpeed(server.arg("speed").c_str(), interval)) {
+      server.send(400, "text/plain", "Некорректные параметры"); return;
+    }
+    const String token = server.arg("token");
+    const uint32_t now = millis();
+    portENTER_CRITICAL(&motorMux);
+    const uint32_t expectedVersion = actuator.version();
+    const uint32_t expectedBoot = actuator.boot();
+    portEXIT_CRITICAL(&motorMux);
+    const bool matches = token == commandToken(expectedBoot, expectedVersion);
+    portENTER_CRITICAL(&motorMux);
+    const bool initial = !motor.busy();
+    const bool accepted = matches && actuator.steer(now, expectedVersion);
+    if (accepted && initial) {
+      actuatorDirection = direction == "1" ? 1 : -1;
+      digitalWrite(DIR_PIN, direction == "1" ? HIGH : LOW);
+      stepIntervalUs = interval;
+      moveStartedAt = micros();
+      motor.start(48000);
+    }
+    const uint32_t version = actuator.version();
+    const uint32_t boot = actuator.boot();
+    portEXIT_CRITICAL(&motorMux);
+    if (!accepted) { server.send(409, "text/plain", "Команда актуатора устарела"); return; }
+    if (initial) {
+      timerStop(stepTimer);
+      timerWrite(stepTimer, 0);
+      timerAlarm(stepTimer, interval, true, 0);
+      timerStart(stepTimer);
+    }
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "application/json", "{\"token\":\"" + commandToken(boot, version) + "\"}");
+  });
+  server.on("/actuator/stop", HTTP_POST, []() {
+    if (!authorizeCommand()) return;
+    const String token = server.arg("token");
+    portENTER_CRITICAL(&motorMux);
+    const uint32_t sessionVersion = actuator.sessionVersion();
+    const uint32_t boot = actuator.boot();
+    portEXIT_CRITICAL(&motorMux);
+    const bool matches = token == commandToken(boot, sessionVersion);
+    portENTER_CRITICAL(&motorMux);
+    if (matches && actuator.stop(sessionVersion)) {
+      motor.stop();
+      actuatorDirection = 0;
+      digitalWrite(STEP_PIN, LOW);
+    }
+    portEXIT_CRITICAL(&motorMux);
+    server.send(200, "text/plain", "OK");
+  });
   server.on("/stop", HTTP_POST, handleStop);
   server.on("/drive/prepare", HTTP_POST, handleDrivePrepare);
   server.on("/drive", HTTP_POST, handleDrive);
