@@ -24,8 +24,8 @@ struct DriveChannel {
   uint8_t inReverse;
   int8_t lastDirection;
 };
-DriveChannel leftDrive = {32, 27, 14, 0};
-DriveChannel rightDrive = {33, 18, 19, 0};
+DriveChannel leftDrive = {4, 16, 17, 0};
+DriveChannel rightDrive = {21, 18, 19, 0};
 constexpr uint32_t DRIVE_PWM_HZ = 2000;
 constexpr uint32_t DRIVE_PWM_MAX = 255;
 constexpr uint32_t DRIVE_WATCHDOG_US = 20000;
