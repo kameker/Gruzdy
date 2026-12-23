@@ -13,8 +13,8 @@ constexpr char WIFI_NAME[] = "Gruzdy-ESP32";
 constexpr char WIFI_PASSWORD[] = "Gruzdy2026";
 constexpr char WEB_USER[] = "admin";
 constexpr char WEB_PASSWORD[] = "motor2026";
-constexpr uint32_t STEP_PIN = 25;
-constexpr uint32_t DIR_PIN = 26;
+constexpr uint32_t STEP_PIN = 22;
+constexpr uint32_t DIR_PIN = 23;
 constexpr uint32_t STEP_INTERVAL_US = 10000;
 constexpr uint32_t STEP_PULSE_US = 10;
 
